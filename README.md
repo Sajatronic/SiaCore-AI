@@ -1,318 +1,625 @@
-# NexusFlow Data Agent
+# SiaCore-AI Data Agent
 
-Agent آلي يجلب بيانات الأسعار والمخزون من Nexar API ويزامنها مع Supabase
-(جداول `distributer` و `stock`)، مع منع صارم لتكرار سجلات الموزعين عبر
-تطبيع الأسماء (name normalization).
+**An automated electronics supply-chain data synchronization agent that collects component pricing, stock availability, and distributor information from the Nexar API and synchronizes it with Supabase.**
 
-## 1. الإعداد
+The agent is designed to maintain reliable and consistent supplier data through strict MPN validation, distributor name normalization, duplicate prevention, automated stock upserts, and controlled batch processing.
 
-```bash
-cd nexusflow-agent
-python -m venv venv
-source venv/bin/activate   # على ويندوز: venv\Scripts\activate
-pip install -r requirements.txt
+---
 
-cp .env.example .env
-# افتح .env واملأ:
-#   SUPABASE_URL, SUPABASE_SERVICE_KEY
-#   NEXAR_CLIENT_ID, NEXAR_CLIENT_SECRET
+## Table of Contents
+
+- [Overview](#overview)
+- [Key Features](#key-features)
+- [System Architecture](#system-architecture)
+- [Technology Stack](#technology-stack)
+- [Project Structure](#project-structure)
+- [Installation and Setup](#installation-and-setup)
+- [Configuration](#configuration)
+- [Running the Agent](#running-the-agent)
+- [Batch Processing and Checkpoint Management](#batch-processing-and-checkpoint-management)
+- [Distributor Resolution and Deduplication](#distributor-resolution-and-deduplication)
+- [Stock Synchronization and Data Integrity](#stock-synchronization-and-data-integrity)
+- [Distributor Data Enrichment](#distributor-data-enrichment)
+- [Logging and Monitoring](#logging-and-monitoring)
+- [API Reliability and Error Handling](#api-reliability-and-error-handling)
+- [Database Migrations](#database-migrations)
+- [Important Operational Notes](#important-operational-notes)
+
+---
+
+## Overview
+
+NexusFlow Data Agent automates the collection and synchronization of electronic component supply-chain data.
+
+It retrieves component information and supplier offers from the **Nexar API**, processes and validates the returned data, resolves distributor identities, and synchronizes pricing and availability records with a **Supabase PostgreSQL database**.
+
+The system also includes an offline distributor enrichment workflow that extracts additional company information from distributor websites.
+
+Its main objective is to improve data reliability, prevent duplicate records, and maintain up-to-date supplier information while respecting API rate limits.
+
+## Key Features
+
+- **Automated Data Collection:** Retrieves electronic component and supplier offer information through the Nexar GraphQL API.
+- **Batch Processing:** Processes a configurable number of MPNs per execution.
+- **Checkpoint Management:** Resumes processing from the last saved position.
+- **Strict MPN Validation:** Prevents incorrect component matches while supporting formatting variations.
+- **Distributor Deduplication:** Uses deterministic name normalization and matching to avoid duplicate distributor records.
+- **Automated Stock Synchronization:** Inserts or updates supplier offers using database-level conflict handling.
+- **Distributor Enrichment:** Extracts company information, including founding year, from distributor websites.
+- **API Retry Mechanism:** Handles temporary network and server failures with exponential backoff.
+- **Execution Logging:** Maintains a summary record for each agent run in Supabase.
+- **Database Integrity:** Uses unique constraints, migrations, and controlled default values to maintain consistent records.
+
+## System Architecture
+
+The system consists of two independent workflows:
+
+1. Live Data Synchronization Pipeline
+2. Offline Distributor Enrichment Pipeline
+
+### Architecture Diagram
+
+![NexusFlow Data Agent Architecture](docs/data-flow.png)
+
+### 1. Live Data Synchronization Pipeline
+
+The live pipeline retrieves component and supplier information from Nexar and synchronizes it with Supabase.
+
+**Workflow:**
+
+1. **Execution Trigger:** Starts through a manual command or scheduled execution.
+2. **MPN Retrieval:** Retrieves component MPNs from the `parts` table in Supabase.
+3. **Nexar API Request:** Sends GraphQL queries to retrieve component and supplier offer information.
+4. **MPN Validation:** Validates returned component identifiers against the requested MPN.
+5. **Result Consolidation:** Merges supplier offers from all matching component results to avoid losing data when Nexar returns multiple records for the same MPN.
+6. **Distributor Resolution:** Normalizes distributor names and matches them against existing database records.
+7. **Distributor Management:** Reuses existing distributor codes or creates new distributor records when no match is found.
+8. **Stock Synchronization:** Inserts or updates supplier offers in the `stock` table.
+9. **Execution Tracking:** Updates the run summary in `agent_logs` and maintains the local processing checkpoint.
+
+### 2. Offline Distributor Enrichment Pipeline
+
+This workflow enriches existing distributor records independently of live Nexar synchronization.
+
+It reads distributor records from Supabase and attempts to extract additional company information from their websites.
+
+The `--scrape-founded-year` functionality supports:
+
+- Extracting structured `foundingDate` information from JSON-LD metadata.
+- Using explicit textual indicators such as `Founded`, `Established`, `Since`, and `Est.` as a fallback.
+- Validating extracted years before updating the database.
+- Recording the extraction source and supporting text in `research_notes`.
+- Recording `Not found` when no reliable founding year can be extracted, according to the configured project decision.
+
+---
+
+## Technology Stack
+
+| Technology | Purpose |
+|---|---|
+| Python | Core application and automation logic |
+| Nexar GraphQL API | Component, pricing, and supplier data retrieval |
+| Supabase | PostgreSQL database and data synchronization |
+| REST API Client | Communication with Supabase |
+| SQL | Database constraints, schema updates, and migrations |
+| APScheduler | Scheduled agent execution |
+| JSON | Local checkpoint persistence |
+| Python Logging | Execution diagnostics and error reporting |
+
+---
+
+## Project Structure
+
+```text
+Scraper-Agent/
+│
+├── main.py
+├── config.py
+├── nexar_client.py
+├── stock_sync.py
+├── distributor_resolver.py
+├── parts_resolver.py
+├── backfill_distributors.py
+├── scheduler.py
+├── checkpoint.py
+├── checkpoint.json
+├── logger.py
+│
+├── migration_001.sql
+├── migration_002.sql
+├── migration_003.sql
+├── migration_004.sql
+├── migration_005.sql
+├── migration_006.sql
+├── migration_007.sql
+│
+├── debug_all_parts_lifecycle.py
+├── debug_lead_time.py
+│
+├── requirements.txt
+├── .gitignore
+└── README.md
 ```
 
-## 2. التشغيل اليدوي
+### Core Modules
+
+| Module | Responsibility |
+|---|---|
+| `main.py` | Application entry point and execution orchestration |
+| `config.py` | Environment configuration and distributor defaults |
+| `nexar_client.py` | Nexar API communication and retry handling |
+| `stock_sync.py` | MPN validation, result consolidation, and stock upserts |
+| `distributor_resolver.py` | Distributor normalization, matching, and creation |
+| `parts_resolver.py` | Component record resolution |
+| `checkpoint.py` | Batch processing position management |
+| `scheduler.py` | Scheduled agent execution |
+| `logger.py` | Run-level logging and summary updates |
+| `backfill_distributors.py` | Offline distributor data enrichment |
+
+---
+
+## Installation and Setup
+
+### 1. Clone the Repository
 
 ```bash
-# قطعة واحدة (فورية، بدون أي منطق دفعات/checkpoint)
+git clone https://github.com/Sajatronic/SiaCore-AI.git
+cd SiaCore-AI
+```
+
+If you are using the standalone `scraper-agent` branch, switch to it:
+
+```bash
+git checkout scraper-agent
+```
+
+### 2. Create a Virtual Environment
+
+```bash
+python -m venv venv
+```
+
+Activate it:
+
+**Windows:**
+
+```bash
+venv\Scripts\activate
+```
+
+**Linux / macOS:**
+
+```bash
+source venv/bin/activate
+```
+
+### 3. Install Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 4. Configure Environment Variables
+
+Create a `.env` file in the project root and provide the required credentials:
+
+```env
+SUPABASE_URL=your_supabase_url
+SUPABASE_SERVICE_KEY=your_supabase_service_role_key
+
+NEXAR_CLIENT_ID=your_nexar_client_id
+NEXAR_CLIENT_SECRET=your_nexar_client_secret
+```
+
+Additional configuration values can be added as needed.
+
+**Security Note:** Never commit `.env` files or expose API credentials in source code.
+
+---
+
+## Configuration
+
+The agent uses `config.py` and environment variables to control its behavior.
+
+Important settings include:
+
+| Variable | Description | Default |
+|---|---|---|
+| `MAX_PARTS_PER_RUN` | Maximum number of MPNs processed per batch | `50` |
+| `NEXAR_REQUEST_DELAY_SECONDS` | Delay between Nexar requests | `1.0` |
+
+The agent also uses `NEW_DISTRIBUTOR_DEFAULTS` in `config.py` to define safe initial values for newly created distributors.
+
+Examples include:
+
+- `vetting_status = "Not Vetted"`
+- `relationship_tier = "Not Engaged"`
+- `years_relationship = 0.0`
+- `quality_issues_l12m = 0`
+
+`on_time_delivery_rate` is intentionally left `NULL` when no delivery history exists.
+
+---
+
+## Running the Agent
+
+### Manual Execution
+
+To process a single component immediately:
+
+```bash
 python main.py --mpn LM358 --type manual
+```
 
-# دفعة (يُقرأ كل أرقام القطع تلقائياً من جدول parts في Supabase) - يعالج
-# تلقائياً MAX_PARTS_PER_RUN فقط
+To process a batch of components:
+
+```bash
 python main.py --batch --type manual
+```
 
-# تجاوز الحد الافتراضي لهذا التشغيل فقط
+To override the batch size for one execution:
+
+```bash
 python main.py --batch --limit 20 --type manual
+```
 
-# تصفير نقطة التوقف والبدء من أول القائمة من جديد
+To reset the checkpoint and restart processing from the beginning:
+
+```bash
 python main.py --batch --reset-checkpoint
 ```
 
-## 3. نظام الدفعات (Batch) وحل مشكلة حد Nexar API ⭐
+### Scheduled Execution
 
-بما أن Nexar API له حد للطلبات (rate limit)، الـ Agent **لا يعالج كل
-القطع الموجودة في جدول `parts` دفعة واحدة**. بدلاً من ذلك:
-
-- عند `--batch`، يُقرأ عمود `mpn` بالكامل من جدول `parts` في Supabase
-  (مرتَّباً حسب `id` لثبات الترتيب بين التشغيلات)، **وليس** من أي ملف محلي.
-- `MAX_PARTS_PER_RUN` (في `.env`, افتراضياً 50): أقصى عدد قطع يُعالَج في
-  التشغيل الواحد.
-- `NEXAR_REQUEST_DELAY_SECONDS` (افتراضياً 1.0): تأخير بالثواني بين كل
-  طلب وطلب لـ Nexar داخل نفس التشغيل.
-- `checkpoint.json`: ملف محلي (يُنشأ تلقائياً بجانب الكود) يحفظ آخر موضع
-  توقّفنا عنده في القائمة. كل تشغيل جديد يكمل من هناك، ولمّا يوصل لآخر
-  القائمة يرجع للبداية تلقائياً (دورة كاملة/round robin) — لا تكرار
-  ولا فجوات.
-
-مثال: لو عندك 500 قطعة في جدول `parts` و `MAX_PARTS_PER_RUN=50`، تحتاج 10
-تشغيلات لتغطية القائمة كاملة مرة واحدة (مثلاً عبر الجدولة كل ساعة)، وبعدها
-تبدأ الدورة التالية تلقائياً لتحديث الأسعار من جديد.
-
-⚠️ ملف `checkpoint.json` محلي فقط (على القرص، ليس في Supabase). لو نشرت
-الـ Agent على منصة بدون تخزين دائم (ephemeral)، تأكد إنه محفوظ في volume
-دائم، وإلا سيرجع للبداية عند كل إعادة تشغيل للخدمة.
-
-⚠️ إضافة/حذف قطع في جدول `parts` أثناء التشغيل قد يغيّر ترتيب القائمة
-النسبي (`checkpoint.json` يحفظ مجرد رقم index وليس mpn نفسه) - تأثير
-بسيط عملياً (بعض القطع قد تُعالَج مرتين أو تتخطى دورة، لا تكرار بيانات
-خاطئة) لكن يستحق الانتباه له.
-
-## 4. التشغيل المجدول (احتياطي)
+Run the scheduler:
 
 ```bash
 python scheduler.py
 ```
 
-يعمل كعملية دائمة (long-running)، ويشغّل دفعة واحدة (`run_batch_with_checkpoint`)
-كل ساعة افتراضياً (عدّل `CronTrigger` داخل `scheduler.py` حسب باقة Nexar
-عندك — كل ساعة، كل 15 دقيقة، يومياً... إلخ). يمكن أيضاً نشره كخدمة Docker
-أو على Railway/Render بدل الاعتماد على cron الخاص بنظام التشغيل.
+The scheduler runs the batch processing workflow periodically.
 
-## 5. آلية منع تكرار الموزعين (الأهم في المشروع)
+The default schedule is hourly and can be modified through the `CronTrigger` configuration in `scheduler.py`.
 
-راجع `distributor_resolver.py`. الملخص:
+The agent can also be deployed as a persistent service using Docker or a hosting platform such as Railway or Render, provided that persistent storage is configured for the checkpoint file.
 
-1. أي اسم موزع قادم من Nexar يُطبَّع: أحرف صغيرة، حذف كلمات ضوضاء
-   (Inc, Ltd, Electronics...)، حذف الرموز والمسافات.
-2. يُقارَن بنفس الأسماء المطبَّعة لكل الموزعين الموجودين في `distributer`.
-3. تطابق تام → استخدام `D_code` الموجود، لا إنشاء جديد أبداً.
-4. لا تطابق → إنشاء موزع جديد بكود جديد (`SUPxxx`) وقيم افتراضية آمنة
-   (`D_status = Pending Review`, `vetting_status = Unverified`, ...) بدل NULL.
+---
 
-## 6. آلية التسجيل في `agent_logs`
+## Batch Processing and Checkpoint Management
 
-الجدول الفعلي هو سجل **ملخّص لكل تشغيل** (صف واحد لكل run)، وليس سجل أحداث
-تفصيلية:
+Nexar API requests are subject to rate limits. Therefore, the agent does not process every component in a single execution.
 
+Instead, it uses a controlled batch processing mechanism.
+
+### How It Works
+
+1. Retrieves all MPNs from the `parts` table in Supabase.
+2. Orders the records by `id` to maintain a consistent processing sequence.
+3. Processes only the configured number of components per execution.
+4. Applies a configurable delay between Nexar API requests.
+5. Saves the current processing position in `checkpoint.json`.
+6. Resumes from the saved position during the next execution.
+7. Returns to the beginning after reaching the end of the list.
+
+### Example
+
+If the database contains 500 components and the batch size is 50:
+
+- Each execution processes 50 components.
+- Ten executions cover the full list once.
+- Subsequent executions continue the round-robin cycle.
+
+### Checkpoint Storage
+
+The `checkpoint.json` file is stored locally alongside the application.
+
+**Important:** Deployments using ephemeral storage must mount a persistent volume for this file. Otherwise, the processing position may reset after a service restart.
+
+Changes to the `parts` table during processing can also affect the relative position of the saved index. This may cause some components to be processed again or delayed until a later cycle.
+
+---
+
+## Distributor Resolution and Deduplication
+
+Distributor deduplication is a core part of the data synchronization process.
+
+The system uses deterministic name normalization and matching rather than creating a new distributor record for every API response.
+
+### Resolution Workflow
+
+1. Receives a distributor name from Nexar.
+2. Converts the name to lowercase.
+3. Removes configured noise words such as `Inc`, `Ltd`, and `Electronics`.
+4. Removes unnecessary symbols and whitespace.
+5. Compares the normalized name against existing distributor records.
+6. Reuses the existing `D_code` when an exact normalized match is found.
+7. Creates a new distributor record only when no match exists.
+
+### New Distributor Defaults
+
+New distributor records receive explicitly configured default values through `NEW_DISTRIBUTOR_DEFAULTS`.
+
+The implementation avoids dynamically assigning `"Unknown"` to every database column, since columns may have different data types, such as Boolean, integer, and date.
+
+New fields must be explicitly configured in `config.py`.
+
+---
+
+## Stock Synchronization and Data Integrity
+
+The `stock_sync.py` module handles the validation and synchronization of supplier offers.
+
+### Strict MPN Matching
+
+The agent validates returned component identifiers before processing their supplier offers.
+
+MPN comparison uses a deterministic normalization function that:
+
+- Converts characters to uppercase.
+- Removes non-alphanumeric characters.
+- Compares normalized identifiers.
+
+This allows formatting differences such as:
+
+```text
+ATTINY13ASSUR
+ATTINY13A-SSUR
 ```
-id, run_timestamp, source_name, records_fetched, records_updated,
-status, error_message, records_skipped
+
+to be treated as equivalent for comparison.
+
+However, genuinely different identifiers remain separate:
+
+```text
+EQCO30R5.D
+EQCO30R5.D-TRAY
 ```
 
-`logger.py` يعمل كالتالي:
-1. عند بدء التشغيل: يُنشئ صفاً واحداً بحالة `status = 'running'` فوراً
-   (تقدر تشوفه في القاعدة أثناء التشغيل الفعلي).
-2. أثناء التشغيل: كل الرسائل (معلومات/تحذيرات/أخطاء) تُطبع على الطرفية
-   فقط وتُجمَّع داخلياً في عدادات.
-3. عند الانتهاء: يُحدَّث نفس الصف بالنتائج النهائية:
-   - `records_fetched` = عدد القطع (MPN) التي تمت معالجتها
-   - `records_updated` = عدد صفوف `stock` التي تم إدراجها/تحديثها
-   - `records_skipped` = عدد الموزعين الذين احتاجوا مراجعة يدوية
-   - `status` = `success` / `partial_success` / `failed`
-   - `error_message` = ملخّص نصي لأي أخطاء أو ملاحظات (بما فيها عدد
-     الموزعين الجدد والمطابَقين، لعدم وجود أعمدة مخصصة لها حالياً)
+The original requested MPN remains unchanged in the database.
 
-لو حبيت لاحقاً تفصيل أدق (مثلاً عمود منفصل لعدد الموزعين الجدد)، أقدر أضيفه
-بسهولة بمجرد ما تضيف الأعمدة في Supabase.
+### Multiple Results for the Same MPN
 
-## 7. نقاط أخرى تحتاج تأكيدك قبل أول تشغيل حقيقي ⚠️
+Nexar may return multiple component records containing the same MPN.
 
-- **استعلام Nexar GraphQL** في `nexar_client.py` (`supSearchMpn`) تم اختباره
-  فعلياً وأثبت نجاحه على قطعتين حقيقيتين (`LM358`, `ATTINY13ASSUR`). تمت
-  إضافة `clickUrl` (-> `product_url`)، `factoryLeadDays` (-> `lead_time_days`)،
-  و`specs` (-> `Lifecycle_Status`، عبر البحث عن `attribute.shortname ==
-  "lifecyclestatus"`) بناءً على التوثيق الرسمي لـ Nexar.
-- **`original_source_name`**: لا يوجد له مصدر مباشر من Nexar، فيُثبَّت دائماً
-  كنص `"Nexar API"` لتوثيق مصدر البيانات.
-- **مطابقة سطور `stock`**: اعتمدتُ مفتاحاً منطقياً للـ upsert هو
-  `(mpn, distributor_code, Supplier_SKU, Price_Break_Qty)`. إذا كان عندك
-  تعريف مختلف لما يجعل صف السعر "نفسه" (مثلاً تجاهل `Price_Break_Qty`)،
-  أخبرني لأعدّل المنطق.
+The agent therefore:
 
-## 8. سجل تعديلات (Migration Log) — الدفعة الحالية
+- Collects all component results matching the requested MPN.
+- Merges their supplier offer lists.
+- Uses the first exact matching component record for the main component information.
+- Extracts lifecycle information from the first matching record containing an actual value.
 
-### قاعدة البيانات (`migration_001.sql`)
-- إضافة قيد `UNIQUE (mpn, distributer_code, "Supplier_SKU", "Price_Break_Qty")`
-  على `stock` لمنع التكرار الهائل على مستوى قاعدة البيانات نفسها.
-- إضافة عمود `"Manufacturer_Lifecycle_Status"` (نص) على `stock`. العمود
-  القديم `Lifecycle_Status` **لم يُحذف ولم يُعدَّل** ويبقى كما هو لحين
-  إعادة المسح الشامل والتأكد من امتلاء العمود الجديد.
-- تفعيل RLS على `stock` و `distributer` + سياسة `authenticated`. لا يؤثر
-  على الـ Agent لأنه يتصل بـ service_role key الذي يتجاوز RLS تلقائياً.
+This prevents supplier offers from being silently discarded when they appear in a matching result other than the first one.
 
-### `stock_sync.py`
-- **تحقق MPN صارم**: لو `results[0]["part"]["mpn"]` (بعد `strip()`) لا
-  يطابق الـ mpn المطلوب حرفياً، تتم مقاطعة معالجة القطعة بالكامل (لا يُنشأ
-  سجل parts ولا stock) مع تحذير واضح في اللوج.
-- **تنظيف SKU**: `Supplier_SKU` يُنظَّف بـ `.strip()`. لو فارغ/غائب، يُستبدل
-  بقيمة صناعية `NOSKU-{mpn}-{distributor_code}` لضمان أن قيد الـ UNIQUE
-  الجديد يعمل فعلياً (لأن `NULL != NULL` في SQL ولن يمنع التكرار وحده).
-- **Full update عبر upsert**: استُبدل منطق `SELECT` ثم `INSERT`/`UPDATE`
-  اليدوي بـ `upsert(..., on_conflict="mpn,distributer_code,Supplier_SKU,
-  Price_Break_Qty")` مباشرة على القيد الجديد. هذا يحل مشكلة الـ race
-  condition المحتملة بين تشغيلين متزامنين (مثلاً manual + scheduled)
-  ويضمن تحديث كل الحقول المتاحة معاً بدل تحديث جزئي.
-- **توجيه lifecycle الجديد**: قيمة `lifecycle_status` المستخرجة من Nexar
-  تُكتب الآن في `Manufacturer_Lifecycle_Status` فقط، وليس في العمود القديم.
-- إزالة متغير `distributor_name` غير المستخدم في `sync_part`.
-- لا يزال Lead Time لا يُخمَّن أبداً عند RFQ: يُترك `NULL` ويُسجَّل تحذير.
+### Stock Upsert Strategy
 
-### `distributor_resolver.py`
-- عند إنشاء موزع جديد: تم **تجنّب** القراءة الديناميكية لأعمدة الجدول
-  وملء المجهول منها بـ `"Unknown"` (قرار مرفوض عمداً — راجع التعليق في
-  الكود لسبب الرفض: خطر type mismatch على أعمدة boolean/integer/date).
-  بدلاً من ذلك: union آمن نوعياً بين `extra_fields` (من Nexar، بعد حذف
-  القيم `None`) و `config.NEW_DISTRIBUTOR_DEFAULTS`. أي عمود جديد يُضاف
-  للجدول مستقبلاً يُفعَّل بإضافته صراحة في `config.py`.
+Supplier offers are synchronized using a database upsert operation.
 
-### `nexar_client.py`
-- `search_part` أصبحت تُعيد المحاولة تلقائياً حتى 3 مرات، وبانتظار متزايد
-  (1s, 2s, 4s)، **فقط** عند: أخطاء شبكة/timeout، أو استجابة HTTP بحالة
-  `429`/`500`/`502`/`503`/`504`. أي خطأ آخر (401 مصادقة، 400 query غلط،
-  خطأ GraphQL منطقي) يُرفَع فوراً بدون إعادة محاولة، لأنه سيفشل بنفس الشكل
-  في كل مرة ولا فائدة من الانتظار.
-- بعد استنفاد المحاولات الثلاث تُرفع `NexarRetryExhaustedError`.
+The logical conflict key is:
 
-### خطوة تشغيلية مطلوبة بعد هذه الدفعة
-شغّل إعادة مسح شامل لتحديث `Manufacturer_Lifecycle_Status` لكل القطع:
-```bash
-python main.py --batch parts.txt --reset-checkpoint
+```text
+(mpn, distributer_code, Supplier_SKU, Price_Break_Qty)
 ```
-ثم تحقق يدوياً أن العمود الجديد ممتلئ وأن `stock` خالٍ من التكرارات.
 
-## 9. تحديث لاحق: اكتشاف "تعدد النتائج لنفس MPN" وإصلاحه
+This is supported by a corresponding database-level unique constraint.
 
-أثناء تشخيص سبب ظهور `lead_time_days = NULL` لقطعة معينة رغم أن موقع
-الموزع (Arrow) كان يعرض "Lead time: 8 weeks"، تم فحص استجابة Nexar الخام
-كاملة، وظهر اكتشافان مهمان:
+The implementation uses upsert rather than a separate SELECT followed by INSERT or UPDATE, reducing potential race conditions during concurrent executions.
 
-1. **Arrow نفسه لم يظهر إطلاقاً** ضمن الموزعين اللي رجّعهم Nexar لهذا
-   الاستعلام (من أصل ~28 موزع عبر كل النتائج). القيمة `8 weeks` المعروضة
-   على موقع Arrow غير قابلة للسحب من Nexar لهذا الاستعلام تحديداً - على
-   الأغلب لأن `factoryLeadDays` يعكس lead time المصنّع نفسه (Microchip)
-   وظهر مصادفة بنفس القيمة (`56` يوم) مع موزعين آخرين (Onlinecomponents.com،
-   Microchip direct) يسحبون من نفس خط الإنتاج.
-2. **اكتشاف أهم**: Nexar رجّع نفس الـ `mpn` الحرفي (`EQCO30R5.D`) كـ`part`
-   منفصل **مرتين** في نفس الاستجابة، بمجموعتيّ موزعين مختلفتين تماماً في كل
-   مرة (بالإضافة لنتيجة ثالثة لـ variant مختلف `EQCO30R5.D-TRAY`). الكود
-   القديم (`results[0]["part"]` فقط) كان يُسقط بصمت تام أي موزعين ظهروا في
-   `part` مطابق آخر غير الأول - حتى لو كان `mpn` بتاعه مطابق 100% للمطلوب.
-   هذا خلل اكتمال بيانات (data completeness)، مش مجرد مسألة lead time.
+### Supplier SKU Handling
 
-### الإصلاح المطبَّق في `stock_sync.py`
-- `sync_part` الآن تجمع **كل** الأجزاء (`parts`) اللي `mpn` بتاعها مطابق
-  حرفياً للمطلوب (مش بس أول واحد)، وتدمج قوائم موزعيها (`sellers`) معاً
-  قبل المعالجة.
-- بيانات القطعة نفسها (الوصف، `ensure_exists`) تُؤخذ من أول جزء مطابق فقط.
-- `lifecycle_status` يُستخرج من أول جزء عنده قيمة فعلية (لأن بعض الأجزاء
-  ممكن يكون `specs` فاضي عندها).
-- لا حاجة لإزالة تكرار الموزعين يدوياً عند الدمج: `DistributorResolver`
-  أصلاً يطابق بالاسم المطبَّع فيرجع نفس `D_code`، وقيد `stock_unique_offer`
-  في قاعدة البيانات يحمي من أي تكرار على مستوى صفوف `stock` نفسها.
+`Supplier_SKU` is cleaned using `.strip()`.
 
-### أداة التشخيص (`debug_lead_time.py`)
-تم تحديثها لعرض **كل** النتائج (parts) المرجَّعة، مش بس الأولى، مع تمييز
-واضح لأيها يطابق الـ mpn حرفياً (`--exact-only` لعرض المطابقة فقط - بنفس
-منطق `sync_part` الفعلي).
+If the SKU is missing or empty, the agent generates a deterministic fallback:
 
-## 10. عمود `is_preferred_supplier` في `stock` (`migration_004.sql`)
+```text
+NOSKU-{mpn}-{distributor_code}
+```
 
-عمود `boolean` جديد على `stock`، يُشتق تلقائياً من `dealt_with` الحقيقي
-للموزع في `distributer` وقت المزامنة:
-- `dealt_with = "Yes"` → `is_preferred_supplier = true`
-- `dealt_with = "No"` → `is_preferred_supplier = false`
-- `dealt_with` غير معروف (سجل قديم لسه ما اتعملهاش backfill) →
-  `is_preferred_supplier = NULL` (بدون تخمين).
+This helps ensure that the database unique constraint can prevent duplicate records even when the original SKU is unavailable.
 
-`DistributorResolver` بيحمّل `dealt_with` مع كل موزع (سواء موجود مسبقاً أو
-جديد) ويمرّره في `DistributorMatch.dealt_with`، و`stock_sync.py` بيشتق
-منه القيمة النهائية في `_upsert_offer`.
+### Lifecycle Status
 
-⚠️ اسم العمود الفعلي في القاعدة **lowercase** (`is_preferred_supplier`)
-لأن الـ migration اتنفّذ من غير quotes فحوّله PostgreSQL تلقائياً.
+The lifecycle value extracted from Nexar is written to:
 
-## 11. تطبيع مقارنة الـ MPN (حتمي، ليس fuzzy)
+```text
+Manufacturer_Lifecycle_Status
+```
 
-اكتُشف أن بعض المصنّعين (مثال حقيقي: Microchip مع `ATTINY13ASSUR` مقابل
-`ATTINY13A-SSUR`) يوثّقون نفس القطعة بأكثر من صيغة نصية (فروق شرطات/
-مسافات فقط)، وفحص التطابق الصارم كان يرفضها كـ"قطعة مختلفة" بالخطأ.
+The previous `Lifecycle_Status` column is retained separately.
 
-الحل في `stock_sync.py`: دالة `_normalize_mpn()` تزيل أي رمز غير حرف/رقم
-وتوحّد الحالة (uppercase) **للمقارنة فقط** - القيمة المخزَّنة في `stock`
-تبقى كما طلبها المستخدم حرفياً، بدون أي تعديل. هذا لا يزال حتمياً 100%:
-`EQCO30R5.D` لا يزال مرفوضاً مقابل `EQCO30R5.D-TRAY` (حروف إضافية حقيقية
-= قطعة مختلفة فعلاً)، بينما `ATTINY13ASSUR` يُقبل مقابل `ATTINY13A-SSUR`
-(فرق شكلي بحت).
+### Preferred Supplier Flag
 
-## 12. إصلاح عمود `id` في جدول `parts` (`migration_005.sql`)
+The `is_preferred_supplier` field is derived from the distributor's actual `dealt_with` value:
 
-اكتُشف أن عمود `id` في `parts` من نوع `double precision`، `NOT NULL`،
-بدون أي `default` تلقائي - أي `INSERT` لقطعة جديدة (عبر `parts_resolver.py`)
-كان يفشل بخطأ `null value in column "id"`. تم الإصلاح عبر `sequence` مخصص
-(`parts_id_seq`) مربوط كـ `DEFAULT` على العمود، مضبوط ليبدأ من أكبر `id`
-موجود + 1 (بدون التصادم مع أي بيانات موجودة).
-
-## 13. إثراء `NEW_DISTRIBUTOR_DEFAULTS` بقيم حقيقية إضافية
-
-في `config.py`، تمت إضافة قيم افتراضية حقيقية (وليست تخميناً) لأي موزع
-جديد يُنشأ تلقائياً:
-- `vetting_status = "Not Vetted"` (بدل `"Unverified"`)
-- `relationship_tier = "Not Engaged"`
-- `years_relationship = 0.0`
-- `quality_issues_l12m = 0`
-
-بينما `on_time_delivery_rate` عمداً **غير موجود** في `NEW_DISTRIBUTOR_DEFAULTS`
-ويبقى `NULL` - لأنه معدّل محسوب من `0` طلبات (`0/0` غير معرَّف رياضياً)،
-مش حقيقة بسيطة زي "لسه محصلش أي تعامل".
-
-## 14. `backfill_distributors.py` - تحديثات إضافية
-
-### `--scrape-founded-year`
-Flag جديد يحاول استخراج `company_founded_year` من `D_website`:
-1. **أولوية أولى**: بيانات JSON-LD منظَّمة (`foundingDate`) - أدق مصدر،
-   الموقع نفسه يعلنها صراحة لمحركات البحث.
-2. **fallback**: بحث نصي بكلمات مفتاحية صريحة فقط (`Founded`, `Established`,
-   `Since`, `Est.`) ملتصقة مباشرة بسنة رباعية، مع فحص منطقي (السنة بين
-   1900 والسنة الحالية) لاستبعاد نتائج مستحيلة.
-3. **بقرار صريح من صاحب المشروع**: النتيجة تُكتب **مباشرة** في
-   `company_founded_year` (وليس كمرشّح في `research_notes` فقط، خلافاً
-   لمعيار `--scrape-headquarters`)، + سطر توثيق للمصدر/الاقتباس في
-   `research_notes` للمرجعية.
-4. لو فشل الاستخراج تماماً (مفيش موقع، أو الموقع مالوش أي إشارة واضحة)،
-   يُكتب النص الحرفي `"Not found"` في `company_founded_year` - **بقرار
-   صريح من صاحب المشروع** ليتوافق مع شكل البيانات الموجود بالفعل في
-   الجدول. ⚠️ ملحوظة: بما إن `"Not found"` مش `NULL`، أي تشغيلة قادمة لن
-   تُعيد المحاولة لنفس الموزع تلقائياً - يحتاج تصفير يدوي لـ `NULL` أولاً
-   لو حابين إعادة المحاولة بعد تحديث الموقع.
-
-### إصلاح: روابط `D_website` بدون scheme
-بعض قيم `D_website` مخزَّنة بدون `http://`/`https://` (مثال حقيقي:
-`tomark.co.uk`)، وكانت تفشل بخطأ `Invalid URL: No scheme supplied` قبل
-حتى محاولة فحص الصفحة. تم إضافة `_ensure_url_scheme()` تضيف `https://`
-تلقائياً لو غائبة - تطبيع رابط بسيط وحتمي، وليس تخميناً في المحتوى.
-(`migration_007.sql` بيصفّر الصفوف اللي اتأثرت بهذا الباج تحديداً قبل
-الإصلاح، عشان تُعاد محاولتها).
-
-## 15. سجل ملفات الـ Migration الكامل (بالترتيب)
-
-| الملف | الغرض |
+| `dealt_with` | `is_preferred_supplier` |
 |---|---|
-| `migration_001.sql` | قيد `UNIQUE` على `stock` + عمود `Manufacturer_Lifecycle_Status` + تفعيل RLS |
-| `migration_002.sql` | دمج عمودي lifecycle القديم والجديد |
-| `migration_003.sql` | تصفير `Manufacturer_Lifecycle_Status` (تصحيح بيانات قديمة خاطئة قبل الإصلاح) |
-| `migration_004.sql` | إضافة عمود `is_preferred_supplier` لجدول `stock` |
-| `migration_005.sql` | إصلاح عمود `id` في `parts` (sequence + default) |
-| `migration_006.sql` | *(اختياري/لم يعد مطلوباً)* تصفير قيم "Not found" الحرفية |
-| `migration_007.sql` | تصفير `company_founded_year` للصفوف المتأثرة ببق روابط بدون scheme |
+| `Yes` | `true` |
+| `No` | `false` |
+| Unknown | `NULL` |
 
-⚠️ لازم تُنفَّذ **بالترتيب الرقمي** لإنها مبنية فوق بعض، وبعد كل migration
-يمس بيانات `stock` يُفضَّل تشغيل إعادة مسح شامل:
+No value is inferred when the distributor's relationship status is unknown.
+
+### Lead Time Handling
+
+Lead time is not estimated when Nexar does not provide a reliable value.
+
+For RFQ offers without an available lead time, the field remains `NULL` and a warning is recorded.
+
+---
+
+## Distributor Data Enrichment
+
+The `backfill_distributors.py` module provides an offline workflow for enriching distributor records using their websites.
+
+### Founding Year Extraction
+
+The `--scrape-founded-year` flag attempts to retrieve a company's founding year.
+
+The extraction process follows two stages:
+
+1. **Structured Data:** Checks JSON-LD metadata for a `foundingDate` property.
+2. **Text-Based Fallback:** Searches for explicit indicators such as `Founded`, `Established`, `Since`, and `Est.` followed by a four-digit year.
+
+Extracted years are validated against a reasonable range, starting from 1900 and ending at the current year.
+
+### Data Storage
+
+When a reliable year is found:
+
+- The value is written directly to `company_founded_year`.
+- The source and supporting text are recorded in `research_notes`.
+
+When no reliable year is found, the literal value `Not found` is stored according to the project's data-handling decision.
+
+Records containing `Not found` are not automatically retried unless their values are reset to `NULL`.
+
+### URL Normalization
+
+The enrichment workflow also handles website URLs that do not include a scheme.
+
+For example:
+
+```text
+tomark.co.uk
+```
+
+is normalized to:
+
+```text
+https://tomark.co.uk
+```
+
+This prevents URL parsing errors caused by missing schemes.
+
+---
+
+## Logging and Monitoring
+
+The agent uses the `agent_logs` table to maintain one summary record per execution.
+
+It does not create a separate database record for every individual log message.
+
+### Run Lifecycle
+
+**1. Execution Start**
+
+A new row is inserted immediately with:
+
+```text
+status = running
+```
+
+**2. Execution Processing**
+
+Informational messages, warnings, and errors are printed to the terminal and aggregated internally.
+
+**3. Execution Completion**
+
+The same database row is updated with the final execution summary.
+
+### Log Schema
+
+| Field | Description |
+|---|---|
+| `id` | Unique execution record identifier |
+| `run_timestamp` | Execution timestamp |
+| `source_name` | Data source identifier |
+| `records_fetched` | Number of MPNs processed |
+| `records_updated` | Number of stock rows inserted or updated |
+| `records_skipped` | Number of distributors requiring manual review |
+| `status` | Final execution status |
+| `error_message` | Summary of errors, warnings, and additional execution notes |
+
+Supported final statuses include:
+
+- `success`
+- `partial_success`
+- `failed`
+
+The `error_message` field also includes relevant information such as the number of new and matched distributors, since dedicated database columns are not currently available for these metrics.
+
+---
+
+## API Reliability and Error Handling
+
+The Nexar client implements automatic retries for temporary failures.
+
+### Retry Policy
+
+`search_part` retries up to three times when encountering:
+
+- Network errors.
+- Request timeouts.
+- HTTP `429` responses.
+- HTTP `500`, `502`, `503`, and `504` responses.
+
+The retry delay follows exponential backoff:
+
+| Attempt | Delay |
+|---|---|
+| 1 | 1 second |
+| 2 | 2 seconds |
+| 3 | 4 seconds |
+
+Errors such as HTTP `401`, HTTP `400`, and logical GraphQL errors are raised immediately rather than retried.
+
+After all retry attempts are exhausted, the client raises:
+
+```python
+NexarRetryExhaustedError
+```
+
+This approach avoids unnecessary retries for failures that are unlikely to be resolved by waiting.
+
+---
+
+## Database Migrations
+
+The project includes SQL migrations for database schema updates and data corrections.
+
+Migrations should be reviewed and applied in their intended numerical order.
+
+| Migration | Purpose |
+|---|---|
+| `migration_001.sql` | Adds a unique constraint to stock offers, introduces `Manufacturer_Lifecycle_Status`, and enables RLS policies |
+| `migration_002.sql` | Merges the previous and new lifecycle columns |
+| `migration_003.sql` | Resets `Manufacturer_Lifecycle_Status` to correct previously affected data |
+| `migration_004.sql` | Adds the `is_preferred_supplier` Boolean column |
+| `migration_005.sql` | Fixes the `parts.id` generation issue using a PostgreSQL sequence and default |
+| `migration_006.sql` | Optional historical correction for literal `Not found` values; no longer required for the current workflow |
+| `migration_007.sql` | Resets affected founding-year records so URLs previously missing a scheme can be retried |
+
+### Important Database Notes
+
+- The stock unique constraint prevents duplicate supplier offers at the database level.
+- Row Level Security (RLS) is enabled on `stock` and `distributer`.
+- The agent uses the Supabase service-role key, which bypasses RLS.
+- The `parts.id` sequence starts after the highest existing ID to avoid collisions.
+- The actual column name `is_preferred_supplier` is lowercase because it was created without quoted identifiers in PostgreSQL.
+
+After migrations that affect stock data, a full synchronization run may be required:
+
 ```bash
 python main.py --batch --reset-checkpoint
 ```
 
-## 16. مصدر أرقام القطع (MPN): جدول `parts` بدل ملف محلي
+---
 
-تم إلغاء الاعتماد على ملف `parts.txt` المحلي بالكامل. `--batch` دلوقتي
-يقرأ عمود `mpn` مباشرة من جدول `parts` في Supabase (مرتَّباً حسب `id`)،
-عبر `get_all_mpns_from_parts_table()` في `main.py`. باقي منطق الدفعات
-والـ checkpoint لم يتغيّر - لسه بيعالج جزء محدود فقط في كل تشغيل.
+## Important Operational Notes
 
-`scheduler.py` تم تحديثه بالمثل (لم يعد يشير لأي مسار ملف).
+Before running the agent in production, consider the following:
+
+1. **Credentials:** Store all API credentials and database keys in environment variables.
+2. **Persistent Storage:** Ensure `checkpoint.json` survives application restarts.
+3. **API Limits:** Configure batch size and request delays according to your Nexar API subscription.
+4. **Database Migrations:** Apply the required migrations before using features that depend on their schema changes.
+5. **MPN Source:** Batch processing reads MPNs directly from the Supabase `parts` table, ordered by `id`. It does not depend on a local `parts.txt` file.
+6. **Lead Time:** Missing lead-time values are left `NULL` rather than estimated.
+7. **Data Integrity:** The system combines application-level validation with database-level unique constraints to reduce duplicate and incorrect records.
+
+---
+
+## Project Goal
+
+NexusFlow Data Agent is designed to provide a reliable foundation for electronics supply-chain data collection and synchronization.
+
+By combining automated API integration, deterministic entity resolution, data validation, distributor enrichment, and controlled database updates, it helps maintain more consistent supplier and inventory information for downstream supply-chain intelligence workflows.
